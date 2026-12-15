@@ -1,5 +1,6 @@
 // IronMate — screens. Works with any store that follows the contract in README (store-*.js).
 import * as C from './core.js';
+import { createWeight, WEIGHT_ICON } from './weight.js';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const HEART = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>';
@@ -8,9 +9,10 @@ const ICON = {
   plan: '<svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="3"/><path d="M8 3v4M16 3v4M3.5 10h17"/></svg>',
   progress: '<svg viewBox="0 0 24 24"><path d="M5 20V11M12 20V5M19 20v-6"/></svg>',
   health: '<svg viewBox="0 0 24 24"><path d="M12 3.500s6 6.2 6 10.500a6 6 0 0 1-12 0c0-4.3 6-10.5 6-10.500z"/></svg>',
+  weight: WEIGHT_ICON,
   more: '<svg viewBox="0 0 24 24"><circle cx="5.5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="18.5" cy="12" r="1.3"/></svg>',
 };
-const TABS = ['today', 'plan', 'progress', 'health', 'more'];
+const TABS = ['today', 'plan', 'progress', 'health', 'weight', 'more'];
 const ST_GLYPH = { eaten: '✓', partial: '½', skipped: '✕' };
 const ST_SHORT = { eaten: 'Eaten', partial: 'Partly', skipped: 'Skipped' };
 const AGE_BANDS = ['Under 20', '20–29', '30–40', '41–50', 'Over 50'];
@@ -227,8 +229,8 @@ export function startApp(store, root) {
     const t = today();
     const j = journeyInfo(t);
     const dayText = j.jd < 1 ? `Starts ${C.fmtDate(j.start)}` : `Day ${j.planDay} of ${C.PLAN_DAYS}${j.round ? ` · round ${j.round + 1}` : ''}`;
-    const tabLabel = { today: isTracker() ? 'Today' : 'Family', plan: 'Plan', progress: 'Progress', health: 'Health', more: 'More' };
-    const body = { today: isTracker() ? todayView : familyView, plan: planView, progress: progressView, health: healthView, more: moreView }[ui.tab]();
+    const tabLabel = { today: isTracker() ? 'Today' : 'Family', plan: 'Plan', progress: 'Progress', health: 'Health', weight: 'Weight', more: 'More' };
+    const body = { today: isTracker() ? todayView : familyView, plan: planView, progress: progressView, health: healthView, weight: WJ.view, more: moreView }[ui.tab]();
     return `<div class="app">
       <header class="top">
         <div class="top-row"><div class="brand">IronMate ${HEART}</div><span class="who">${isTracker() ? 'My tracker' : 'Partner view'}</span></div>
@@ -700,7 +702,7 @@ export function startApp(store, root) {
       const ps = ui.pushState;
       const txt = { unsupported: 'This browser cannot show push notifications.', 'needs-install': 'On iPhone, first add this app to the Home Screen: tap Share, then “Add to Home Screen”. Open it from the new icon and come back here.', denied: 'Notifications are blocked for this app. Turn them on in the phone settings.', off: 'Notifications are off on this device.', on: 'Notifications are on for this device.' }[ps] || 'Checking…';
       notify = `<p>${txt}</p><div class="row">${ps === 'off' ? `<button class="btn primary" data-act="push-on">Turn on notifications</button>` : ''}${ps === 'on' ? `<button class="btn" data-act="push-off">Turn off on this device</button><button class="btn" data-act="push-test">Send a test</button>` : ''}</div>
-        <p class="muted small">${isTracker() ? 'You get meal and water reminders, and reminders for doctor visits.' : 'You get reminders for doctor visits and blood tests.'} A meal reminder is skipped when that meal is already logged.</p>`;
+        <p class="muted small">${isTracker() ? 'You get meal and water reminders, and reminders for doctor visits.' : 'You get reminders for doctor visits and blood tests.'} A meal reminder is skipped when that meal is already logged. If you use the weight page, you also get your own weigh-in and food log reminders.</p>`;
     } else {
       notify = `<p>This version shows reminders while it is open. It cannot send an alert when it is closed.</p>
         <p class="muted small">For alerts on the lock screen, add the <b>IronMate calendar file</b> to iPhone Calendar. It came with the setup steps and has a daily alarm for each meal and water time. If you change a time below, change it in Calendar too.</p>`;
@@ -745,19 +747,21 @@ export function startApp(store, root) {
           <li>Adherence numbers show habits. They do not show medical recovery.</li>
           <li>Blood test numbers are stored as you type them. The app does not interpret them.</li>
           <li>Keep your doctor appointments and follow-up blood tests, even when you feel better.</li>
+          <li>The weight page counts calories and shows a trend. It can work out a calorie estimate from a standard formula. All these numbers are estimates, not medical advice.</li>
+          <li>Losing weight fast can be unsafe. If you have low Hb or another health condition, plan weight loss with your doctor.</li>
         </ul>
       </section>`;
   }
 
   /* ---------------- sheets ---------------- */
-  function openSheet(html, onSubmit) {
+  function openSheet(html, onSubmit, onClick) {
     closeSheet(true);
     sheetEl = document.createElement('div');
     sheetEl.className = 'sheet-back';
     sheetEl.innerHTML = `<form class="sheet" novalidate role="dialog" aria-modal="true">${html}</form>`;
     document.body.appendChild(sheetEl);
     const form = sheetEl.querySelector('form');
-    sheetEl.addEventListener('click', (e) => { if (e.target === sheetEl || e.target.closest('[data-close]')) closeSheet(); });
+    sheetEl.addEventListener('click', (e) => { if (e.target === sheetEl || e.target.closest('[data-close]')) return closeSheet(); if (onClick) onClick(e, form); });
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const data = Object.fromEntries(new FormData(form).entries());
@@ -782,7 +786,9 @@ export function startApp(store, root) {
     const current = C.dayMeal(day, j.planDay, c.diet, slot);
     const planned = C.dayMeal({}, j.planDay, c.diet, slot);
     const label = C.SLOTS.find((x) => x.key === slot).label;
-    const list = C.optionsFor(slot, c.diet).slice().sort((a, b) => (b.id === planned.id) - (a.id === planned.id) || C.nutrition(b).fe - C.nutrition(a).fe);
+    const myWl = S().wl && S().me && S().wl.profiles[S().me.id];
+    const byKcal = !!(myWl && myWl.on) && ui.optSort === 'kcal';
+    const list = C.optionsFor(slot, c.diet).slice().sort((a, b) => (b.id === planned.id) - (a.id === planned.id) || (byKcal ? C.nutrition(a).kcal - C.nutrition(b).kcal : C.nutrition(b).fe - C.nutrition(a).fe));
     const cards = list.map((m) => {
       const isCur = m.id === current.id;
       return `<article class="opt ${isCur ? 'is-current' : ''}">
@@ -800,7 +806,8 @@ export function startApp(store, root) {
     sheetEl.className = 'sheet-back';
     sheetEl.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="Options for ${label}">
       <h2>Choose your ${label.toLowerCase()}</h2>
-      <p class="muted small">${list.length} options, highest iron first. The % is the share of one day's need in one serving. All numbers are estimates.</p>
+      <p class="muted small">${list.length} options, ${byKcal ? 'lowest calories' : 'highest iron'} first. The % is the share of one day's need in one serving. All numbers are estimates.</p>
+      ${myWl && myWl.on ? `<div class="choice" role="group" aria-label="Order of the list"><button type="button" data-sort="iron" aria-pressed="${!byKcal}">Highest iron first</button><button type="button" data-sort="kcal" aria-pressed="${byKcal}">Lowest calories first</button></div>` : ''}
       ${c.diet === 'nonveg' ? '<p class="muted small">Iron from egg, chicken, fish and mutton is taken in more easily than iron from plants. A lower number there can still help.</p>' : ''}
       <div class="opts">${cards}</div>
       <button type="button" class="btn block" data-close>Close</button>
@@ -808,6 +815,8 @@ export function startApp(store, root) {
     document.body.appendChild(sheetEl);
     sheetEl.addEventListener('click', (e) => {
       if (e.target === sheetEl || e.target.closest('[data-close]')) return closeSheet();
+      const so = e.target.closest('[data-sort]');
+      if (so) { ui.optSort = so.dataset.sort; return optionsSheet(slot); }
       const b = e.target.closest('[data-pick]');
       if (!b) return;
       const id = b.dataset.pick;
@@ -891,6 +900,29 @@ export function startApp(store, root) {
     });
   }
 
+  // A sheet that is not one simple form: it draws itself again when its own state changes.
+  function openPanel(draw, { click, submit, label } = {}) {
+    closeSheet(true);
+    const el = document.createElement('div');
+    sheetEl = el;
+    el.className = 'sheet-back';
+    const redraw = () => {
+      if (sheetEl !== el) return;
+      const old = el.querySelector('.sheet');
+      const top = old ? old.scrollTop : 0;
+      el.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(label || '')}">${draw()}</div>`;
+      el.querySelector('.sheet').scrollTop = top;
+    };
+    redraw();
+    document.body.appendChild(el);
+    el.addEventListener('click', (e) => {
+      if (e.target === el || e.target.closest('[data-close]')) return closeSheet();
+      if (click) click(e, redraw);
+    });
+    el.addEventListener('submit', (e) => { e.preventDefault(); if (submit) submit(e, redraw); });
+    return { el, redraw };
+  }
+
   function confirmSheet(title, text, label, fn) {
     openSheet(`<h2>${title}</h2><p>${text}</p>${sheetActions(label)}`, async () => { await fn(); return ''; });
   }
@@ -902,6 +934,8 @@ export function startApp(store, root) {
     if (fer !== null && !(fer >= 0 && fer <= 5000)) return { err: 'Ferritin should be a number between 0 and 5000 ng/mL. Please check the report.' };
     return { value: { hb, hbDate: C.isISO(d.hbDate) ? d.hbDate : null, ferritin: fer, ageBand: AGE_BANDS.includes(d.ageBand) ? d.ageBand : null, periods: PERIODS.includes(d.periods) ? d.periods : null, supplements: SUPPS.includes(d.supplements) ? d.supplements : null } };
   }
+
+  const WJ = createWeight({ store, S, ui, C, esc, today, cfg, journeyInfo, render, go, toast, guard, openSheet, openPanel, closeSheet, confirmSheet, sheetActions });
 
   /* ---------------- events ---------------- */
   async function busy(fn) {
@@ -986,7 +1020,7 @@ export function startApp(store, root) {
         const text = C.buildICS({ startISO: today(), times: c.times, waterTimes: c.waterTimes, appts: upcomingAppts() });
         return void guard(store.saveFile('ironmate-reminders.ics', text, 'text/calendar'));
       }
-      default:
+      default: WJ.click(a, el);
     }
   });
 

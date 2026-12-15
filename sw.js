@@ -1,6 +1,6 @@
 // IronMate service worker: offline shell + push notifications.
-const CACHE = 'ironmate-v2';
-const SHELL = ['./', 'index.html', 'styles.css', 'main.js', 'app.js', 'core.js', 'config.js', 'store-supabase.js', 'vendor/supabase.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/apple-touch-icon.png'];
+const CACHE = 'ironmate-v3';
+const SHELL = ['./', 'index.html', 'styles.css', 'main.js', 'app.js', 'core.js', 'wl.js', 'weight.js', 'config.js', 'store-supabase.js', 'vendor/supabase.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/apple-touch-icon.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -44,7 +44,11 @@ self.addEventListener('notificationclick', (event) => {
   const url = new URL((event.notification.data && event.notification.data.url) || './', self.registration.scope).href;
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
-      for (const c of list) if (c.url.startsWith(self.registration.scope) && 'focus' in c) return c.focus();
+      for (const c of list) {
+        if (!c.url.startsWith(self.registration.scope) || !('focus' in c)) continue;
+        if ('navigate' in c && c.url !== url) c.navigate(url).catch(() => {}); // open the right tab, for example #weight
+        return c.focus();
+      }
       return self.clients.openWindow(url);
     }),
   );

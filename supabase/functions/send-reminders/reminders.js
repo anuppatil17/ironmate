@@ -62,3 +62,47 @@ export function dueReminders({ config, day, appts = [], date, minutes, windowMin
   }
   return out;
 }
+
+const MEAL_REMINDERS = [
+  ['breakfast', 'Breakfast', '08:30'],
+  ['lunch', 'Lunch', '13:30'],
+  ['snack', 'Evening snack', '17:00'],
+  ['dinner', 'Dinner', '20:30'],
+];
+
+/**
+ * Weight journey reminders. Each person gets their own.
+ *   people: [{ user, role, profile, stats, foodSlots }]
+ *     profile   = that person's weight journey settings ({ on, remind: { on, weigh, meals: { breakfast, lunch, snack, dinner } } })
+ *     stats     = their numbers for today ({ weight, ... })
+ *     foodSlots = the meal times they already logged food for today, for example ['breakfast', 'lunch']
+ *   planOn = the iron meal plan is running. The tracker then already gets a reminder at each plan meal,
+ *            so she gets no second food reminder from here.
+ * Each item: { key, user, title, body }. A reminder is skipped when the thing is already logged.
+ */
+export function dueWeightReminders({ people = [], planOn = false, minutes, windowMin = 10 }) {
+  const out = [];
+  const inWindow = (t) => HHMM.test(t) && mins(t) <= minutes && minutes - mins(t) < windowMin;
+  for (const p of people) {
+    const pr = p && p.profile;
+    if (!pr || pr.on !== true) continue;
+    const r = pr.remind && typeof pr.remind === 'object' ? pr.remind : {};
+    if (r.on === false) continue;
+    const weigh = HHMM.test(r.weigh) ? r.weigh : '07:30';
+    const short = String(p.user).slice(0, 8);
+    if (inWindow(weigh) && !(p.stats && p.stats.weight != null)) {
+      out.push({ key: `wl-weigh-${short}`, user: p.user, title: 'Time to weigh in', body: 'Open IronMate and log your weight for today.' });
+    }
+    if (p.role === 'tracker' && planOn) continue;
+    const meals = r.meals && typeof r.meals === 'object' ? r.meals : {};
+    const logged = Array.isArray(p.foodSlots) ? p.foodSlots : [];
+    for (const [key, label, def] of MEAL_REMINDERS) {
+      // An older profile had one "food" time. It is used for dinner.
+      const t = HHMM.test(meals[key]) ? meals[key] : key === 'dinner' && HHMM.test(r.food) ? r.food : def;
+      if (inWindow(t) && !logged.includes(key)) {
+        out.push({ key: `wl-meal-${key}-${short}`, user: p.user, title: `${label}: log your food`, body: 'Open IronMate and add what you ate. It takes one minute.' });
+      }
+    }
+  }
+  return out;
+}

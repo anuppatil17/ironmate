@@ -1,5 +1,6 @@
 // Store for the standalone PWA. Data lives in your own Supabase project (see README).
 import { cleanDay, iso, addDays } from './core.js';
+import { cleanStats, cleanFood, cleanProfile, applyStatsPatch } from './wl.js';
 
 const b64ToBytes = (s) => {
   const pad = '='.repeat((4 - (s.length % 4)) % 4);
@@ -12,7 +13,7 @@ const LOAD_ERR = 'Could not load the data. Please check your connection.';
 
 export function createSupabaseStore(sb) {
   const listeners = new Set();
-  const state = { status: 'loading', me: {}, role: null, canWrite: true, stale: false, config: null, days: {}, labs: [], appts: [], cheers: [], inviteCode: '' };
+  const state = { status: 'loading', me: {}, role: null, canWrite: true, stale: false, config: null, days: {}, labs: [], appts: [], cheers: [], inviteCode: '', members: [], wl: { profiles: {}, stats: {}, food: {}, sync: null } };
   const emit = () => listeners.forEach((fn) => fn());
   const overrides = new Map();
   const chains = new Map();
@@ -86,6 +87,55 @@ export function createSupabaseStore(sb) {
       state.cheers = rows.map((r) => ({ id: r.id, text: r.body, at: r.created_at }));
     },
   };
+  // ---- weight journey: each person's own rows; both people in the family can read them
+  const wlLoaders = {
+    async wl_profiles() {
+      const rows = check(await sb.from('wl_profiles').select('user_id, data').eq('family_id', fid), LOAD_ERR);
+      const out = {};
+      for (const r of rows) out[r.user_id] = cleanProfile(r.data);
+      state.wl = { ...state.wl, profiles: out };
+    },
+    async wl_stats() {
+      const since = addDays(iso(new Date()), -400);
+      const rows = check(await sb.from('wl_stats').select('user_id, day, data').eq('family_id', fid).gte('day', since), LOAD_ERR);
+      const out = {};
+      for (const r of rows) (out[r.user_id] = out[r.user_id] || {})[r.day] = cleanStats(r.data);
+      state.wl = { ...state.wl, stats: out };
+    },
+    async wl_food() {
+      const since = addDays(iso(new Date()), -45);
+      const rows = check(await sb.from('wl_food').select('id, user_id, day, slot, name, qty, kcal, protein').eq('family_id', fid).gte('day', since).order('created_at'), LOAD_ERR);
+      const out = {};
+      for (const r of rows) {
+        const e = cleanFood({ id: r.id, slot: r.slot, name: r.name, qty: r.qty || '', kcal: r.kcal, p: r.protein == null ? 0 : Number(r.protein) });
+        if (!e) continue;
+        const mine = (out[r.user_id] = out[r.user_id] || {});
+        (mine[r.day] = mine[r.day] || []).push(e);
+      }
+      state.wl = { ...state.wl, food: out };
+    },
+    async wl_sync() {
+      const r = check(await sb.from('wl_sync').select('created_at, last_at, last_note').eq('user_id', uid).maybeSingle(), LOAD_ERR);
+      state.wl = { ...state.wl, sync: r ? { on: true, lastAt: r.last_at, lastNote: r.last_note || '' } : { on: false } };
+    },
+    async family_members() {
+      const rows = check(await sb.from('family_members').select('user_id, role, display_name').eq('family_id', fid), LOAD_ERR);
+      state.members = rows.map((r) => ({ id: r.user_id, role: r.role, name: r.display_name || '' }));
+    },
+  };
+  let wlReady = true; // false when the weight tables are not in the database yet
+  async function loadWl() {
+    try { await Promise.all(Object.values(wlLoaders).map((fn) => fn())); wlReady = true; } catch { wlReady = false; }
+  }
+  function refreshWl(table) {
+    clearTimeout(timers[table]);
+    timers[table] = setTimeout(async () => {
+      try { await wlLoaders[table](); if (table === 'wl_stats') await wlLoaders.wl_sync(); } catch { /* keep what we have */ }
+      emit();
+    }, 250);
+  }
+  const needWl = () => { if (!wlReady) throw userError('The weight page is not ready on the server yet. Please try again later.'); };
+
   function refresh(table) {
     clearTimeout(timers[table]);
     timers[table] = setTimeout(async () => {
@@ -99,10 +149,12 @@ export function createSupabaseStore(sb) {
     if (channel) { sb.removeChannel(channel); channel = null; }
     serverDays = {}; serverConfig = null; overrides.clear();
     state.labs = []; state.appts = []; state.cheers = []; state.inviteCode = '';
+    state.members = []; state.wl = { profiles: {}, stats: {}, food: {}, sync: null };
     if (!m) { fid = null; state.role = null; project(); state.status = 'ready'; emit(); return; }
     fid = m.family_id;
     state.role = m.role;
     await Promise.all(Object.values(loaders).map((fn) => fn()));
+    await loadWl();
     // Keep the reminder time zone right if she travels.
     if (m.role === 'tracker') {
       const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -111,6 +163,9 @@ export function createSupabaseStore(sb) {
     channel = sb.channel('family-' + fid);
     for (const t of Object.keys(loaders)) {
       channel.on('postgres_changes', { event: '*', schema: 'public', table: t, filter: t === 'families' ? `id=eq.${fid}` : `family_id=eq.${fid}` }, () => refresh(t));
+    }
+    for (const t of ['wl_profiles', 'wl_stats', 'wl_food', 'family_members']) {
+      channel.on('postgres_changes', { event: '*', schema: 'public', table: t, filter: `family_id=eq.${fid}` }, () => refreshWl(t));
     }
     channel.subscribe();
     state.status = 'ready';
@@ -137,12 +192,12 @@ export function createSupabaseStore(sb) {
           // Wait a moment: our own sign-in / sign-out calls reload by themselves.
           setTimeout(() => { if (next !== uid && !starting) start(); }, 300);
         });
-        document.addEventListener('visibilitychange', () => { if (!document.hidden && fid) Object.keys(loaders).forEach(refresh); });
+        document.addEventListener('visibilitychange', () => { if (!document.hidden && fid) { Object.keys(loaders).forEach(refresh); Object.keys(wlLoaders).forEach(refreshWl); } });
       }
       const user = data.session && data.session.user;
       if (!user) { uid = null; fid = null; state.role = null; state.me = {}; state.status = 'signedOut'; emit(); return; }
       uid = user.id;
-      state.me = { email: user.email || '' };
+      state.me = { id: user.id, email: user.email || '' };
       await loadFamily();
     } catch (e) {
       state.status = 'error';
@@ -266,6 +321,48 @@ export function createSupabaseStore(sb) {
     async addCheer(text) {
       check(await sb.from('cheers').insert({ family_id: fid, body: String(text).slice(0, 200) }));
       await loaders.cheers(); emit(); return true;
+    },
+    /* ---- weight journey ---- */
+    async saveWlProfile(profile) {
+      needWl();
+      const data = cleanProfile(profile);
+      state.wl = { ...state.wl, profiles: { ...state.wl.profiles, [uid]: data } };
+      emit();
+      check(await sb.from('wl_profiles').upsert({ user_id: uid, family_id: fid, data }, { onConflict: 'user_id' }).select('user_id'));
+      return true;
+    },
+    async saveWlStats(date, patch) {
+      needWl();
+      const mine = state.wl.stats[uid] || {};
+      // Show it at once; the server does the same merge and its answer is the truth.
+      state.wl = { ...state.wl, stats: { ...state.wl.stats, [uid]: { ...mine, [date]: applyStatsPatch(mine[date], patch, true) } } };
+      emit();
+      try {
+        const data = check(await sb.rpc('wl_save_stats', { p_day: date, p_patch: patch }));
+        const now = state.wl.stats[uid] || {};
+        state.wl = { ...state.wl, stats: { ...state.wl.stats, [uid]: { ...now, [date]: cleanStats(data) } } };
+      } catch (e) { await wlLoaders.wl_stats().catch(() => {}); emit(); throw e; }
+      emit();
+      return true;
+    },
+    async addWlFood(date, entry) {
+      needWl();
+      const v = cleanFood(entry);
+      if (!v) throw userError('This food could not be read. Please check the numbers.');
+      check(await sb.from('wl_food').insert({ user_id: uid, family_id: fid, day: date, slot: v.slot, name: v.name, qty: v.qty || null, kcal: v.kcal, protein: v.p }).select('id'));
+      await wlLoaders.wl_food(); emit(); return true;
+    },
+    async deleteWlFood(id) { needWl(); check(await sb.from('wl_food').delete().eq('id', id)); await wlLoaders.wl_food(); emit(); return true; },
+    wlSync: {
+      // Makes a new private key for the phone shortcut. The old key stops working.
+      async create() {
+        needWl();
+        const key = check(await sb.rpc('wl_sync_create'), 'Could not make the link. Please try again.');
+        await wlLoaders.wl_sync(); emit();
+        const base = (sb.functionsUrl ? sb.functionsUrl.href : `${sb.supabaseUrl || ''}/functions/v1`).replace(/\/$/, '');
+        return { key, url: `${base}/health-sync?key=${key}` };
+      },
+      async remove() { needWl(); check(await sb.rpc('wl_sync_remove')); await wlLoaders.wl_sync(); emit(); return true; },
     },
     async saveFile(filename, text, mime) {
       const url = URL.createObjectURL(new Blob([text], { type: mime || 'text/plain' }));

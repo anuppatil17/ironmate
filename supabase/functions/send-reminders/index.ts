@@ -12,7 +12,7 @@
 
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import webpush from "npm:web-push@3.6.7";
-import { dueReminders, localParts } from "./reminders.js";
+import { dueReminders, dueWeightReminders, localParts } from "./reminders.js";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -92,13 +92,13 @@ Deno.serve(async (req) => {
     const vapid = await getVapid(admin);
     webpush.setVapidDetails(Deno.env.get("VAPID_SUBJECT") ?? url, vapid.publicKey, vapid.privateKey);
 
-    async function send(subs: Sub[], payload: { title: string; body: string; tag: string }) {
+    async function send(subs: Sub[], payload: { title: string; body: string; tag: string; url?: string }) {
       let sent = 0;
       for (const s of subs) {
         try {
           await webpush.sendNotification(
             { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
-            JSON.stringify({ ...payload, url: "./#today" }),
+            JSON.stringify({ url: "./#today", ...payload }),
             { TTL: 1800 },
           );
           sent++;
@@ -160,9 +160,29 @@ Deno.serve(async (req) => {
         admin.from("appointments").select("id, kind, on_date, at_time, title, place, done").eq("family_id", f.id).eq("done", false).gte("on_date", date),
       ]);
       const due = dueReminders({ config: f.config, day: dayRow?.data ?? {}, appts: appts ?? [], date, minutes, windowMin: 10 });
-      if (!due.length) continue;
 
       const { data: members } = await admin.from("family_members").select("user_id, role").eq("family_id", f.id);
+
+      // Weight journey: each person has their own weigh-in reminder and a food log reminder for each meal.
+      let dueWeight: { key: string; user: string; title: string; body: string }[] = [];
+      const { data: profiles } = await admin.from("wl_profiles").select("user_id, data").eq("family_id", f.id);
+      if ((profiles ?? []).some((p) => p.data?.on === true)) {
+        const [{ data: stats }, { data: foods }] = await Promise.all([
+          admin.from("wl_stats").select("user_id, data").eq("family_id", f.id).eq("day", date),
+          admin.from("wl_food").select("user_id, slot").eq("family_id", f.id).eq("day", date),
+        ]);
+        const people = (profiles ?? []).map((p) => ({
+          user: p.user_id,
+          role: (members ?? []).find((m) => m.user_id === p.user_id)?.role,
+          profile: p.data,
+          stats: (stats ?? []).find((s) => s.user_id === p.user_id)?.data ?? {},
+          foodSlots: (foods ?? []).filter((x) => x.user_id === p.user_id).map((x) => x.slot),
+        }));
+        const planOn = f.config?.setupDone === true && typeof f.config?.startDate === "string" && date >= f.config.startDate;
+        dueWeight = dueWeightReminders({ people, planOn, minutes, windowMin: 10 });
+      }
+      if (!due.length && !dueWeight.length) continue;
+
       const { data: subs } = await admin.from("push_subscriptions").select("id, user_id, endpoint, p256dh, auth").eq("family_id", f.id);
 
       for (const r of due) {
@@ -171,6 +191,11 @@ Deno.serve(async (req) => {
         if (dup) continue;
         const ids = (members ?? []).filter((m) => r.to === "both" || m.role === "tracker").map((m) => m.user_id);
         total += await send(((subs ?? []) as Sub[]).filter((s) => ids.includes(s.user_id)), { title: r.title, body: r.body, tag: r.key });
+      }
+      for (const r of dueWeight) {
+        const { error: dup } = await admin.from("reminder_log").insert({ family_id: f.id, day: date, key: r.key });
+        if (dup) continue;
+        total += await send(((subs ?? []) as Sub[]).filter((s) => s.user_id === r.user), { title: r.title, body: r.body, tag: r.key, url: "./#weight" });
       }
     }
 
